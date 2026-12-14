@@ -83,9 +83,12 @@ HashJoin::HashJoin(Operator& build, Operator& probe, KeyFn build_key, KeyFn prob
 // canonicalized — equal values land in equal buckets.
 void HashJoin::partition_side(Operator& child, const KeyFn& key,
                               Partitions& partitions) {
-    (void)child;
-    (void)key;
-    (void)partitions;
+     while (std::optional<tuple::Tuple> row = child.next()) {
+        const std::size_t bucket =
+            hash_key(key(*row)) % partitions.bucket_count();
+
+        partitions.write(bucket, *row);
+    }
 }
 
 // HashJoin::load_partition — Phase II's per-pair setup: build the
@@ -104,7 +107,26 @@ void HashJoin::partition_side(Operator& child, const KeyFn& key,
 // probe side's bucket `index`, and reset probe_row_, match_position_,
 // partition_index_, past_bucket_count_.
 void HashJoin::load_partition(std::size_t index) {
-    (void)index;
+    table_.clear();
+    probe_row_.reset();
+    match_position_ = 0;
+    partition_index_ = index;
+
+    if (index >= build_partitions_->bucket_count()) {
+        past_bucket_count_ = true;
+        return;
+    }
+
+    past_bucket_count_ = false;
+
+    build_partitions_->scan_start(index);
+
+    while (std::optional<tuple::Tuple> row =
+               build_partitions_->scan_next()) {
+        table_[build_key_(*row)].push_back(*row);
+    }
+
+    probe_partitions_->scan_start(index);
 }
 
 // HashJoin::open — start one run. This is Phase I (the Volcano
@@ -119,6 +141,20 @@ void HashJoin::load_partition(std::size_t index) {
 // sets (create()); route each side with partition_side (build first,
 // then probe); load_partition(0); set running_.
 void HashJoin::open() {
+    assert(!running_ && "HashJoin::open on an already open join");
+
+    build_->open();
+    probe_->open();
+
+    build_partitions_->create();
+    probe_partitions_->create();
+
+    partition_side(*build_, build_key_, *build_partitions_);
+    partition_side(*probe_, probe_key_, *probe_partitions_);
+
+    load_partition(0);
+
+    running_ = true;
 }
 
 // HashJoin::next — Phase II, streamed partition pair by partition pair
@@ -144,6 +180,45 @@ void HashJoin::open() {
 // run. Honor the header's contract: assert next() is not called before
 // open().
 std::optional<tuple::Tuple> HashJoin::next() {
+     assert(running_ && "HashJoin::next before open");
+
+    while (!past_bucket_count_) {
+        if (!probe_row_) {
+            probe_row_ = probe_partitions_->scan_next();
+            match_position_ = 0;
+
+            if (!probe_row_) {
+                load_partition(partition_index_ + 1);
+                continue;
+            }
+        }
+
+        const auto group = table_.find(probe_key_(*probe_row_));
+
+        if (group != table_.end()) {
+            const auto& matches = group->second;
+
+            while (match_position_ < matches.size()) {
+                const tuple::Tuple& build_row =
+                    matches[match_position_++];
+
+                tuple::Tuple combined = *probe_row_;
+
+                for (std::size_t i = 0;
+                     i < build_row.column_count(); ++i) {
+                    combined.add_column(build_row.column(i));
+                }
+
+                if (!predicate_ || predicate_(combined)) {
+                    return combined;
+                }
+            }
+        }
+
+        probe_row_.reset();
+        match_position_ = 0;
+    }
+
     return std::nullopt;
 }
 
@@ -156,6 +231,23 @@ std::optional<tuple::Tuple> HashJoin::next() {
 // run is live: clear table_ and the cursor state, erase_all() both
 // partition sets, close both children, drop running_.
 void HashJoin::close() {
+    if (!running_) {
+        return;
+    }
+
+    table_.clear();
+    probe_row_.reset();
+    match_position_ = 0;
+    partition_index_ = 0;
+    past_bucket_count_ = false;
+
+    build_partitions_->erase_all();
+    probe_partitions_->erase_all();
+
+    build_->close();
+    probe_->close();
+
+    running_ = false;
 }
 
 }
